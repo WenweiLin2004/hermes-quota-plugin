@@ -111,7 +111,8 @@ def _fetch_with_post(post):
 
 class CredentialTests(unittest.TestCase):
     def test_no_credential_is_no_credentials(self):
-        with mock.patch.object(mod, "_load_credential", return_value=None):
+        with mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_fetch_linux_cli", return_value=None):
             self.assertEqual(
                 mod.fetch_antigravity_quota().unavailable_reason, "no-credentials")
 
@@ -391,10 +392,155 @@ class AntigravityOptInTests(unittest.TestCase):
         cli.config = config
         with mock.patch.dict(sys.modules, {"hermes_cli": cli, "hermes_cli.config": config}):
             with mock.patch.dict(os.environ, {}, clear=True), \
-                    mock.patch.object(mod, "_load_credential", return_value=None) as load_credential:
+                    mock.patch.object(mod, "_load_credential", return_value=None) as load_credential, \
+                    mock.patch.object(mod, "_fetch_linux_cli", return_value=None):
                 result = PROVIDER_FETCHERS["antigravity"]()
         self.assertEqual(result.unavailable_reason, "no-credentials")
         load_credential.assert_called_once_with()
+
+
+class LinuxCliFallbackTests(unittest.TestCase):
+    _ORCA_SINGLE = {
+        "ok": True,
+        "result": {
+            "rateLimits": {
+                "antigravity": {
+                    "status": "ok",
+                    "buckets": [
+                        {"id": "gemini-5h", "usedPercent": 11, "resetsAt": 1798702972000},
+                        {"id": "gemini-weekly", "usedPercent": 24, "resetsAt": 1799032280000},
+                        {"id": "3p-5h", "usedPercent": 0, "resetsAt": None},
+                        {"id": "3p-weekly", "usedPercent": 0, "resetsAt": None},
+                    ],
+                },
+                "antigravityAccounts": [
+                    {
+                        "accountId": "acct-1",
+                        "email": "primary@example.invalid",
+                        "active": True,
+                        "rateLimits": {
+                            "status": "ok",
+                            "buckets": [
+                                {"id": "gemini-5h", "usedPercent": 11, "resetsAt": 1798702972000},
+                                {"id": "gemini-weekly", "usedPercent": 24, "resetsAt": 1799032280000},
+                                {"id": "3p-5h", "usedPercent": 0, "resetsAt": None},
+                                {"id": "3p-weekly", "usedPercent": 0, "resetsAt": None},
+                            ],
+                        },
+                    }
+                ],
+            }
+        },
+    }
+
+    _ORCA_MULTI = {
+        "ok": True,
+        "result": {
+            "rateLimits": {
+                "antigravityAccounts": [
+                    {
+                        "accountId": "acct-1",
+                        "email": "primary@example.invalid",
+                        "active": True,
+                        "rateLimits": {
+                            "status": "ok",
+                            "buckets": [
+                                {"id": "gemini-5h", "usedPercent": 15, "resetsAt": 1798702972000},
+                            ],
+                        },
+                    },
+                    {
+                        "accountId": "acct-2",
+                        "email": "backup@example.invalid",
+                        "active": False,
+                        "rateLimits": {
+                            "status": "ok",
+                            "buckets": [
+                                {"id": "gemini-5h", "usedPercent": 5, "resetsAt": 1798702972000},
+                            ],
+                        },
+                    },
+                ]
+            }
+        },
+    }
+
+    _AGY_USAGE = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "remaining_fraction": 0.76, "reset_time": "2027-01-04T03:11:20Z"},
+                            {"id": "gemini-5h", "remaining_fraction": 0.89, "reset_time": "2026-12-31T07:42:52Z"},
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {"id": "3p-weekly", "remaining_fraction": 1},
+                            {"id": "3p-5h", "remaining_fraction": 1},
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+
+    def test_orca_single_account_fallback_parses_all_buckets(self):
+        done = mock.Mock(returncode=0, stdout=json.dumps(self._ORCA_SINGLE))
+        with mock.patch.object(mod.sys, "platform", "linux"), \
+                mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_resolve_cli", side_effect=lambda n: "/usr/bin/orca-ide" if n == "orca-ide" else None), \
+                mock.patch.object(mod.subprocess, "run", return_value=done):
+            res = mod.fetch_antigravity_quota()
+        self.assertIsNone(res.unavailable_reason)
+        self.assertEqual(len(res.windows), 4)
+        self.assertEqual(res.accounts, [])
+        by_label = {w.label: w for w in res.windows}
+        self.assertEqual(by_label["Gemini · 5h"].used_percent, 11.0)
+        self.assertEqual(by_label["Gemini · 5h"].reset_at, "2026-12-31T07:42:52Z")
+        self.assertEqual(by_label["Gemini · week"].used_percent, 24.0)
+
+    def test_orca_multi_account_expands_extra_accounts(self):
+        done = mock.Mock(returncode=0, stdout=json.dumps(self._ORCA_MULTI))
+        with mock.patch.object(mod.sys, "platform", "linux"), \
+                mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_resolve_cli", side_effect=lambda n: "/usr/bin/orca-ide" if n == "orca-ide" else None), \
+                mock.patch.object(mod.subprocess, "run", return_value=done):
+            res = mod.fetch_antigravity_quota()
+        self.assertIsNone(res.unavailable_reason)
+        self.assertEqual(res.windows[0].used_percent, 15.0)
+        self.assertEqual(len(res.accounts), 1)
+        self.assertEqual(res.accounts[0].id, "acct-2")
+        self.assertEqual(res.accounts[0].label, "backup@example.invalid")
+        self.assertEqual(res.accounts[0].windows[0].used_percent, 5.0)
+
+    def test_agy_cli_fallback_when_orca_unavailable(self):
+        done = mock.Mock(returncode=0, stdout=json.dumps(self._AGY_USAGE))
+        with mock.patch.object(mod.sys, "platform", "linux"), \
+                mock.patch.object(mod, "_load_credential", return_value=None), \
+                mock.patch.object(mod, "_fetch_from_orca", return_value=None), \
+                mock.patch.object(mod, "_resolve_cli", side_effect=lambda n: "/usr/bin/agy" if n == "agy" else None), \
+                mock.patch.object(mod.subprocess, "run", return_value=done):
+            res = mod.fetch_antigravity_quota()
+        self.assertIsNone(res.unavailable_reason)
+        self.assertEqual(len(res.windows), 4)
+        by_label = {w.label: w for w in res.windows}
+        self.assertEqual(by_label["Gemini · 5h"].used_percent, 11.0)
+        self.assertEqual(by_label["Gemini · week"].used_percent, 24.0)
+        self.assertEqual(by_label["Gemini · week"].reset_at, "2027-01-04T03:11:20Z")
+
+    def test_linux_cli_fallback_skipped_on_non_linux(self):
+        with mock.patch.object(mod.sys, "platform", "darwin"), \
+                mock.patch.object(mod, "_fetch_from_orca") as orca, \
+                mock.patch.object(mod, "_fetch_from_agy") as agy:
+            self.assertIsNone(mod._fetch_linux_cli(mod.Deadline(5.0)))
+        orca.assert_not_called()
+        agy.assert_not_called()
 
 
 class RegistrationTests(unittest.TestCase):

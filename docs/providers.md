@@ -89,10 +89,15 @@ Alternatively, set `HERMES_QUOTA_ANTIGRAVITY_ENABLED=1`. If enabled, the plugin
 reads Antigravity's token from Windows Credential Manager (`gemini:antigravity`),
 macOS Keychain (service `gemini`, account `antigravity`; `agy`'s `go-keyring-base64:`
 wrapper is unwrapped before parse), or Linux's
-`~/.gemini/antigravity-cli/antigravity-oauth-token` file. It refreshes the token
-with Antigravity's installed-app OAuth client identity, then calls Google's
-quota service using the spoofed `User-Agent: antigravity/2.8.0 windows/amd64`.
-Credential stores are read-only; refreshed tokens stay in memory.
+`~/.gemini/antigravity-cli/antigravity-oauth-token` file. On Linux, when that
+file is absent (for example when `agy` stores credentials in the OS keyring or
+Orca manages accounts), it falls back read-only to `orca-ide account list --json`
+(supporting multi-account cards and account switching) and then
+`agy --output-format json -p=/usage` (zero tokens). When using the token file
+path, it refreshes the token with Antigravity's installed-app OAuth client
+identity, then calls Google's quota service using the spoofed
+`User-Agent: antigravity/2.8.0 windows/amd64`. Credential stores are read-only;
+refreshed tokens stay in memory.
 
 ### DeepSeek
 

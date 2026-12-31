@@ -39,7 +39,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+from datetime import datetime, timezone
 import json
+import os
 import subprocess
 import sys
 import urllib.error
@@ -49,6 +51,7 @@ from typing import Any, Optional
 
 from .base import (
     Deadline,
+    QuotaAccount,
     QuotaResult,
     QuotaWindow,
     build_unavailable,
@@ -368,12 +371,203 @@ def _plan(access_token: str, *, timeout: float = _TIMEOUT_S) -> Optional[str]:
     return None
 
 
+def _resolve_cli(name: str) -> Optional[str]:
+    """Locate a user CLI binary even under minimal systemd/Desktop PATH."""
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    for extra in (os.path.expanduser("~/.local/bin"), "/usr/local/bin"):
+        if extra not in dirs:
+            dirs.append(extra)
+    for directory in dirs:
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _ms_to_iso(ms: Any) -> Optional[str]:
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(
+            float(ms) / 1000.0, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _windows_from_orca_rl(rl: Any) -> list[QuotaWindow]:
+    if not isinstance(rl, dict) or rl.get("status") != "ok":
+        return []
+    by_id: dict[str, dict[str, Any]] = {}
+    for bucket in rl.get("buckets") or ():
+        if not isinstance(bucket, dict):
+            continue
+        bid = bucket.get("id") or bucket.get("bucketId") or bucket.get("bucket_id")
+        if isinstance(bid, str) and bid and bid not in by_id:
+            by_id[bid] = bucket
+    windows: list[QuotaWindow] = []
+    for bucket_id, label, group in _BUCKETS:
+        bucket = by_id.get(bucket_id)
+        if not bucket:
+            continue
+        used = bucket.get("usedPercent")
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            continue
+        used_f = max(0.0, min(100.0, float(used)))
+        windows.append(QuotaWindow(
+            label=f"{group} · {label}",
+            used_percent=round(used_f, 2),
+            reset_at=_ms_to_iso(bucket.get("resetsAt")),
+        ))
+    return windows
+
+
+def _fetch_from_orca(deadline: "Deadline") -> Optional[QuotaResult]:
+    """Read live Antigravity quota (and multi-account rows) via ``orca-ide``."""
+    exe = _resolve_cli("orca-ide")
+    if not exe or deadline.expired():
+        return None
+    try:
+        done = subprocess.run(
+            [exe, "account", "list", "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, deadline.slice(8.0)),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        return None
+    result = payload.get("result") if isinstance(payload, dict) else None
+    rate_limits = result.get("rateLimits") if isinstance(result, dict) else None
+    if not isinstance(rate_limits, dict):
+        return None
+
+    ag_accounts = rate_limits.get("antigravityAccounts")
+    active_entry: Optional[dict[str, Any]] = None
+    extra_entries: list[dict[str, Any]] = []
+    if isinstance(ag_accounts, list) and ag_accounts:
+        for entry in ag_accounts:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("active") and active_entry is None:
+                active_entry = entry
+            else:
+                extra_entries.append(entry)
+        if active_entry is None and extra_entries:
+            active_entry = extra_entries.pop(0)
+
+    primary_rl = (
+        (active_entry.get("rateLimits") if active_entry else None)
+        or rate_limits.get("antigravity")
+    )
+    windows = _windows_from_orca_rl(primary_rl)
+    if not windows:
+        return None
+
+    details: list[str] = []
+    extra_accounts: list[QuotaAccount] = []
+    if extra_entries:
+        active_email = (active_entry or {}).get("email")
+        if isinstance(active_email, str) and active_email.strip():
+            details.append(f"Active: {active_email.strip()}")
+        for idx, entry in enumerate(extra_entries, start=2):
+            acct_id = entry.get("accountId") or f"account-{idx}"
+            raw_email = entry.get("email")
+            label = (
+                raw_email.strip()
+                if isinstance(raw_email, str) and raw_email.strip()
+                else f"Account {idx}"
+            )
+            rl = entry.get("rateLimits")
+            acct_windows = _windows_from_orca_rl(rl)
+            if acct_windows:
+                extra_accounts.append(QuotaAccount(
+                    id=str(acct_id),
+                    label=label,
+                    windows=acct_windows,
+                ))
+            else:
+                err = rl.get("error") if isinstance(rl, dict) else None
+                extra_accounts.append(QuotaAccount(
+                    id=str(acct_id),
+                    label=label,
+                    unavailable_reason=str(err) if err else "no-data",
+                ))
+    return QuotaResult(
+        label=_PROVIDER_ID,
+        windows=windows,
+        details=details,
+        accounts=extra_accounts,
+    )
+
+
+def _fetch_from_agy(deadline: "Deadline") -> Optional[QuotaResult]:
+    """Fallback to official ``agy --output-format json -p=/usage`` (0 tokens)."""
+    exe = _resolve_cli("agy")
+    if not exe or deadline.expired():
+        return None
+    try:
+        done = subprocess.run(
+            [exe, "--output-format", "json", "-p=/usage"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, deadline.slice(12.0)),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0 or not done.stdout.strip():
+        return None
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        return None
+    cmd = payload.get("command") if isinstance(payload, dict) else None
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+    found: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        for bucket in group.get("buckets") or ():
+            if not isinstance(bucket, dict):
+                continue
+            bid = bucket.get("id") or bucket.get("bucketId") or bucket.get("bucket_id")
+            if isinstance(bid, str) and bid and bid not in found:
+                found[bid] = bucket
+    windows = [w for w in (
+        _window(found[bucket_id], f"{group} · {label}")
+        for bucket_id, label, group in _BUCKETS if bucket_id in found
+    ) if w is not None]
+    if not windows:
+        return None
+    return QuotaResult(label=_PROVIDER_ID, windows=windows)
+
+
+def _fetch_linux_cli(deadline: "Deadline") -> Optional[QuotaResult]:
+    """Read Antigravity quota via Orca or agy CLI on Linux when no token file exists."""
+    if sys.platform != "linux":
+        return None
+    return _fetch_from_orca(deadline) or _fetch_from_agy(deadline)
+
+
 def fetch_antigravity_quota() -> QuotaResult:
     # The refresh, quota and plan calls are serial; they share one deadline so
     # the provider as a whole stays inside quota_cache.REFRESH_BUDGET_S.
     deadline = Deadline(_FETCH_BUDGET_S)
     cred = _load_credential()
     if not cred:
+        via_cli = _fetch_linux_cli(deadline)
+        if via_cli is not None:
+            return via_cli
         return build_unavailable(_PROVIDER_ID, "no-credentials")
     access_token, reason = _access_token(cred, deadline)
     if not access_token:
